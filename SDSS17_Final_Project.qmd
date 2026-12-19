@@ -1,0 +1,977 @@
+---
+title: "Classifying Celestial Objects with Machine Learning"
+subtitle: "An Analysis of Stellar Classification and the Role of Redshift Using SDSS DR17"
+author:
+  - name: "Lillian Xue"
+    affiliation: "UCSB | PSTAT 231 | Fall 2026"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-title: "Table of Contents"
+    toc-location: left
+    toc-depth: 2
+    number-sections: true
+editor: visual
+---
+
+# Introduction
+
+## Background and Motivation
+
+The dataset focused on for this project is a stellar classification dataset from Sloan Digital Sky Survey DR17 (SDSS17). The survey contains records of the spectra of objects observed in the sky using a telescope in New Mexico. These objects are classified into three categories: stars, galaxies, and quasars.
+
+A star is a giant ball of hot gas filled mainly with hydrogen, but also contains some helium and small amounts of other elements.
+
+![Figure 1. Our sun as an example of star from <https://science.nasa.gov/universe/stars/>.](images/clipboard-3284111138.png)
+
+A galaxy is a huge collection of gas, dust, and billions of stars and their planetary systems, held together by gravity.
+
+![Figure 2. Our Milky Way as an example of galaxy from <https://science.nasa.gov/universe/galaxies/>.](images/clipboard-1333336121.png)
+
+A quasar is the core of a galaxy where a supermassive black hole is violently devouring matter. Extremely bright light across a range of wavelengths is emitted by the high-speed orbiting gas and dust around the black hole. The magnetic field of this powerful black hole captures particles from the accretion disk and ejects them along its poles.
+
+![Figure 3. An example of the quasar from <https://science.nasa.gov/mission/hubble/science/science-behind-the-discoveries/hubble-quasars/>.](images/clipboard-4151184777.png)
+
+A large number of celestial objects were observed and recorded constantly. To classify these objects in an easier way, classification in machine learning is a useful method. This project aims to use classification to explore how models distinguish between stars, galaxies, and quasars based on the information given in the dataset about the objects, as well as how including or excluding redshift measurements can affect classification performance.
+
+## Overview of the Dataset
+
+The Stellar Classification Dataset from SDSS17 includes a large number of observations. Every row in the column of the dataset shows information about one observed object, and the columns contain information about the object's identifiers, its position in the sky, its brightness measured with five different filters, and its redshift value.
+
+There are 100,000 observations and 18 columns in the dataset, with 17 feature columns as predictors and 1 class identification column as the outcome. Among these 17 feature columns, 8 of them are measurements (`alpha`, `delta`, `u`, `g`, `r`, `i`, `z`, `redshift`), and the remaining 9 columns are identifiers and variables describing how and when the object was observed. `class` is a categorical response variable for object class, which classifies each object into either star (STAR), galaxy (GALAXY), or quasar (QSO).
+
+The dataset can be obtained on Kaggle as a CSV file. The following citation is provided by the author:
+
+fedesoriano. (January 2022). Stellar Classification Dataset - SDSS17. Retrieved \[October 18, 2026\] from <https://www.kaggle.com/fedesoriano/stellar-classification-dataset-sdss17>.
+
+## Research Questions
+
+The research questions (RQs) for this project are:
+
+1.  Can we accurately classify celestial objects as stars, galaxies, or quasars based on their positions in the sky, their brightness through five filters, and their redshifts?
+
+2.  How much harder the classification becomes without considering redshift, which carries the most information about the object.
+
+Four classification methods will be used and compared, including Linear Discriminant Analysis (LDA), Quadratic Discriminant Analysis (QDA), Decision Tree, and Random Forest. Cross-validation will be conducted to select the best models, and those ones that are selected will then be evaluated and compared.
+
+# Exploratory Data Analysis
+
+Exploratory data analysis (EDA) need to be done before modeling. We will load the dataset and import packages that we will be used for later coding.
+
+## Loading Dataset
+
+```{r, setup, message=FALSE, warning=FALSE, echo = FALSE}
+library(tidyverse)
+library(naniar)
+library(corrr)
+library(corrplot)
+library(tidymodels)
+library(discrim)
+library(rpart)
+library(rpart.plot)
+library(ranger)
+library(vip)
+library(knitr)
+library(kableExtra)
+tidymodels_prefer()
+set.seed(231)
+```
+
+```{r, dataset loading, echo = TRUE}
+# Load dataset
+stars <- read_csv(
+  'star_classification.csv',
+  col_types = cols(
+    obj_ID = col_character(),
+    spec_obj_ID = col_character()
+  ),
+  show_col_types = FALSE
+)
+
+# Dataset
+stars %>%
+  head(6) %>%
+  rmarkdown::paged_table()
+```
+
+## Missing and Duplicated Data
+
+After taking a peek at our dataset, we want to deal with any missing or invalid data.
+
+```{r, warnings = FALSE}
+colSums(is.na(stars))
+```
+
+According to the above output, we can see that there is no `NA` values is any column of our dataset, but how about those invalid data or placeholders?
+
+```{r}
+# Check for invalid measurements
+stars %>%
+  filter(u <= -9000 | g <= -9000 | z <= -9000) %>%
+  select(u, g, r, i, z, class)
+```
+
+We found one row with -9999 values in `u`, `g`, and `z`. Since only one observation among 100,000 contains invalid value, we can simply remove it from our dataset.
+
+```{r}
+# Remove the invalid observation
+stars_clean <- stars %>%
+  filter(u > -9000, g > -9000, z > -9000)
+nrow(stars_clean)
+```
+
+We then are let with 99999 other observations that contain valid values for measurements after cleaning. We also want to ensure there is no duplicated observations.
+
+```{r}
+# Check repeated object identifiers
+stars %>%
+  count(obj_ID, sort = TRUE) %>%
+  filter(n > 1) %>%
+  head(10)
+
+# Check completely duplicated rows
+sum(duplicated(stars))
+```
+
+There are no completely duplicated rows, but we discovered 10 observation IDs that appear multiple times. The below code check whether the observations with the same ID are classified into different classes and whether the useful columns contain the same values.
+
+```{r}
+# Different class for the same ID?
+stars %>%
+  group_by(obj_ID) %>%
+  summarise(
+    n = n(),
+    n_classes = n_distinct(class)
+  ) %>%
+  filter(n_classes > 1) %>%
+  arrange(desc(n))
+
+# Check one duplicated ID example
+stars %>%
+  filter(obj_ID == '1.237659326031e+18') %>%
+  select(
+    obj_ID, spec_obj_ID, alpha, delta,
+    u, g, r, i, z, redshift, class, MJD
+  ) %>%
+  rmarkdown::paged_table()
+
+# Check for duplicated spec_ob_ID
+sum(duplicated(stars$spec_obj_ID))
+
+# Check for duplicated predictors
+stars %>%
+  select(alpha, delta, u, g, r, i, z, redshift, class) %>%
+  duplicated() %>%
+  sum()
+```
+
+From this output, we found that although their IDs (obj_ID) are the same, each of them contain different values for other columns. Since this cannot provide strong evidence that the observations are duplicated or incorrectly labeled, we will keep these observations. The object identifiers will be excluded from the predictor set for later analysis as well.
+
+## Codebook and Predictor Selection
+
+There are a total of 18 variables in the dataset, and we want to select predictors for our classification from these variables. Since there are nine identifiers, including information about how and when an object was observed, they are excluded from the predictors to prevent data leakage. The remaining eight predictors are all numerical variables, including two spatial coordinates, five photometric magnitudes, and redshift. `class` is the response variable.
+
+```{r}
+# Select predictors and the response variable
+stars_model <- stars_clean %>%
+  select(alpha, delta, u, g, r, i, z, redshift, class) %>%
+  mutate(class = factor(class))
+
+stars_model %>%
+  head(5) %>%
+  rmarkdown::paged_table()
+```
+
+The table of all the 18 variables including their explanation, data type, unit, and role in classification process are shown below.
+
+```{r, echo=FALSE}
+codebook <- tibble(
+  Variable = c(
+    'obj_ID', 'alpha', 'delta',
+    'u', 'g', 'r', 'i', 'z',
+    'run_ID', 'rerun_ID', 'cam_col',
+    'field_ID', 'spec_obj_ID', 'class',
+    'redshift', 'plate', 'MJD', 'fiber_ID'
+  ),
+
+  Type = c(
+    'Identifier',
+    rep('Continuous', 7),
+    'Identifier',
+    'Identifier',
+    'Discrete',
+    'Identifier',
+    'Identifier',
+    'Categorical',
+    'Continuous',
+    'Identifier',
+    'Discrete',
+    'Identifier'
+  ),
+
+  Description = c(
+    'Object identifier assigned by SDSS',
+    'Right ascension of the celestial object',
+    'Declination of the celestial object',
+    'Ultraviolet filter in the photometric system',
+    'Green filter in the photometric system',
+    'Red filter in the photometric system',
+    'Near Infrared filter in the photometric system',
+    'Infrared filter in the photometric system',
+    'Run Number used to identify the specific scan',
+    'Rerun Number to specify how the image was processed',
+    'Camera column to identify the scanline within the run',
+    'Field number to identify each field',
+    'Unique ID used for optical spectroscopic objects (2 different observations with the same spec_obj_ID must share the output class)',
+    'Object class (galaxy, star or quasar object)',
+    'Redshift value based on the increase in wavelength',
+    'Plate ID, identifies each plate in SDSS',
+    'Modified Julian Date, used to indicate when a given piece of SDSS data was taken',
+    'Fiber ID that identifies the fiber that pointed the light at the focal plane in each observation'
+  ),
+
+  Unit = c(
+    'N/A',
+    'Degrees', 'Degrees',
+    rep('Magnitude', 5),
+    rep('N/A', 6),
+    'Dimensionless',
+    'N/A',
+    'Days',
+    'N/A'
+  ),
+
+  Role = c(
+    'Excluded',
+    rep('Predictor', 7),
+    rep('Excluded', 5),
+    'Response',
+    'Predictor (full model only)',
+    rep('Excluded', 3)
+  )
+)
+```
+
+```{r}
+codebook %>%
+  kable(
+    caption = 'Codebook for the Stellar Classification Dataset',
+    align = 'lllll'
+  )%>%
+  kable_styling(
+    bootstrap_options = c('striped', 'hover'),
+    full_width = TRUE
+  )
+```
+
+## Distribution of Classes
+
+Then we want to know the proportion of each object class, along with a graph showing the distribution.
+
+```{r}
+stars_model %>%
+  count(class) %>%
+  mutate(proportion = round(proportions(n), 4)) %>%
+  kable(caption = 'Distribution of celestial object classes') %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r}
+# Data Distribution
+ggplot(stars_model, aes(x = class, fill = class)) +
+  geom_bar(show.legend = FALSE) +
+  labs(
+    title = 'Distribution of Object Classes',
+    x = 'Object Class',
+    y = 'Count'
+  )
+```
+
+From the statistics and the graph, we observed an imbalance between classes, with galaxy account for approximately 59.45% of the observations, stars accounting for 21.59%, and 18.96% for quasars. For prediction accuracy, stratified sampling will be used to maintain the original class proportions for later analysis.
+
+## Redshift Distribution
+
+Since `redshift` contains more information for classifying sky objects, we want to see how redshift value distributes for different classes.
+
+```{r}
+# Boxplot for redshift
+ggplot(stars_model, aes(x = class, y = redshift, fill = class)) +
+  geom_boxplot(show.legend = FALSE) +
+  labs(
+    title = 'Redshift Distribution by Object Class',
+    x = 'Object Class',
+    y = 'Redshift'
+  )
+```
+
+```{r}
+stars_model %>%
+  group_by(class) %>%
+  summarise(
+    n = n(),
+    mean = mean(redshift),
+    sd = sd(redshift),
+    median = median(redshift),
+    IQR = IQR(redshift)
+  ) %>%
+  kable(
+    digits = 6,
+    caption = 'Summary statistics of redshift by object class'
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+Based on the graph and the table, we notice that there are observed differences in the mean redshift value for different classes of objects. For stars, the mean redshift is close to 0, with a small standard deviation. Quasars, on the other hand, have a large mean redshift and also a larger variability in their value. Galaxies tend to have a larger mean redshift than stars but smaller than quasars, and the values have less variability than that of quasars.
+
+These observed differences in redshift distributions indicate that redshift may be a predictor that contains stronger information for distinguishing between sky object classes. However, since there are still overlaps between galaxies' and quasars' distributions, redshift alone may not be enough for separating these two classes.
+
+As I mentioned in the Research Questions (RQs), we will explore how classification performance may change depending on whether or not redshift is included as a predictor variable.
+
+## Photometric Magnitude Distributions
+
+We also wants to explore how the distribution of the five photometric magnitude variables.
+
+```{r}
+stars_model %>%
+  pivot_longer(
+    cols = c(u, g, r, i, z),
+    names_to = 'Filter',
+    values_to = 'Magnitude'
+  ) %>%
+  mutate(
+    Filter = factor(Filter, levels = c('u', 'g', 'r', 'i', 'z'))
+  ) %>%
+  ggplot(aes(x = class, y = Magnitude, fill = class)) +
+  geom_boxplot(show.legend = FALSE) +
+  facet_wrap(~ Filter, ncol = 3) +
+  labs(
+    title = 'Photometric Magnitudes by Object Class',
+    x = 'Object Class',
+    y = 'Magnitude'
+  )
+```
+
+The distributions of photometric magnitudes for the three classes change based on filters. Galaxies appear to have the largest median magnitude in the u filter, quasars appear to have large median magnitudes in the r, i, and z filters, and stars appear to have higher median magnitudes in the u filter, but their median magnitudes tend to remain consistent under the other four filters. We can observe overlaps among these three classes for all five filters, especially for stars and galaxies, so a single photometric magnitude variable may not provide us with much information for distinguishing between object classes.
+
+## Spatial Distribution
+
+For our last two predictors `alpha` and `delta`, their distributions of different classes are shown in the plot below.
+
+```{r}
+set.seed(131)
+stars_model %>%
+  group_by(class) %>%
+  slice_sample(n = 1500) %>%
+  ungroup() %>%
+  ggplot(aes(x = alpha, y = delta, color = class)) +
+  geom_point(alpha = 0.3, size = 0.8, show.legend = FALSE) +
+  facet_wrap(~ class) +
+  labs(
+    title = 'Spatial Distribution of Celestial Objects',
+    subtitle = '1,500 randomly sampled observations per class',
+    x = 'Alpha - Right Ascension (degrees)',
+    y = 'Delta - Declination (degrees)'
+  ) +
+  theme_minimal()
+```
+
+We focus on 1500 observations from each of the three classes for our plot. We can see that galaxies and quasars are primarily concentrated in the region where alpha is approximately 100°–250°, with additional clusters near 0° and 360°. Stars appear more scattered and include some observations at other latitudes. The similar patterns for all three classes may be due to the observation coverage of the SDSS, and this might not be the actual distribution of these objects in the entire sky. Our findings indicate that, similar to the five filters, a single spatial coordinate may not provide much information about the objects' class.
+
+## Correlation and Collinearity
+
+A correlation matrix is useful for detecting collinearity.
+
+```{r}
+stars_model %>%
+  select(-class) %>%
+  cor() %>%
+  corrplot(type = 'lower', diag = FALSE, method = 'color', 
+           addCoef.col = 'black',number.cex = 0.8
+  )
+```
+
+We can see that there are some large correlation values for the filter pairs, where r and g have a correlation value of 0.93, r and i have a value of 0.96, i and z have a value of 0.97, and r and z have a value of 0.92. This means that these measurements obtained by different photometric filters can contain overlapping information, indicating potential collinearity. Thus, this issue will be considered for model fitting and comparison.
+
+# Model Set Up
+
+After doing the EDA, we will then start our model setup. According to our RQs, two predictor sets should be considered, with one including all eight predictors and another one including all the other predictors except for redshift.
+
+## Training and Testing Split
+
+The first thing we will do is split the data into training and testing. I chose to set the training proportion to 80% and the testing proportion to 20%. Since we have class imbalance, stratified sampling is performed to maintain the same class proportions in both the testing and training data.
+
+```{r}
+#| eval: false
+
+set.seed(131)
+
+stars_split <- stars_model %>%
+  initial_split(prop = 0.8, strata = class)
+
+stars_train <- training(stars_split)
+stars_test <- testing(stars_split)
+```
+
+To ensure that the models are consistent throughout this report, the data split and cross-validation folds are saved and will be reused in later analysis.
+
+```{r}
+setup <- readRDS('model_results/model_setup.rds')
+
+stars_split <- setup$split
+stars_train <- setup$train
+stars_test <- setup$test
+```
+
+Below is a table check for proportions.
+
+```{r}
+bind_rows(
+  stars_model %>% mutate(Dataset = 'Original'),
+  stars_train %>% mutate(Dataset = 'Training'),
+  stars_test %>% mutate(Dataset = 'Testing')
+) %>%
+  group_by(Dataset, class) %>%
+  summarise(n = n(), .groups = 'drop_last') %>%
+  mutate(Proportion = round(n / sum(n) * 100, 2)) %>%
+  ungroup() %>%
+  kable(
+    caption = 'Class distributions before and after stratified sampling',
+    format.args = list(big.mark = ',')
+  ) %>%
+  kable_styling(full_width = FALSE)
+```
+
+From the table, we ensure that stratified sampling maintains the original class proportions.
+
+## 5-Fold Cross-Validation
+
+To save computation time, since we have a large dataset, we will perform 5-fold cross-validation on our training data to estimate classification performance. For each iteration, since k = 5, four folds are used for model fitting, and one is used for validation. These folds are used for all models and both predictor sets for a consistent comparison.
+
+```{r}
+#| eval: false
+set.seed(131)
+stars_folds <- vfold_cv(stars_train, v = 5, strata = class)
+```
+
+```{r}
+stars_folds <- setup$folds
+stars_folds
+```
+
+## Creating Recipes
+
+Since we have two predictor sets, two recipes will be created for the training data. The two recipes differ only in whether redshift is included or not.
+
+```{r}
+#| eval: false
+# Recipe A with redshift
+recipe_full <- recipe(class ~ ., data = stars_train) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+
+# Recipe B without redshift
+recipe_no_redshift <- recipe(class ~ ., data = stars_train) %>%
+  step_rm(redshift) %>%
+  step_zv(all_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+```
+
+```{r}
+recipe_full <- setup$recipe_full
+recipe_no_redshift <- setup$recipe_no_redshift
+```
+
+We checked the variance to remove the predictors without variability. Since all the predictors have non-zero variance, none of them were dropped. The ranges of values for our different predictors vary greatly, so normalization is used to standardize them to make the mean = 0 and the standard deviation = 1. We do not need to use dummy encoding or deal with missing values since our selected predictors are all numerical without invalid or missing values.
+
+# Model Building
+
+Now we want to build our models. Four classification methods will be fitted using both predictor sets, including linear discriminant analysis (LDA), quadratic discriminant analysis (QDA), decision tree, and random forest.
+
+To make the code less complicated, we want to define an evaluation metric for all models at the beginning of our model building. I chose to use accuracy and ROC AUC.
+
+```{r}
+stars_metrics <- metric_set(accuracy, roc_auc)
+```
+
+Accuracy is used as a main evaluation criterion for comparisons between models and hyperparameter selection, and ROC AUC gives us information about how well the model distinguishes between the three classes.
+
+Since the decision tree and random forest are run in separate R files, we need to save the results into this final report.
+
+```{r}
+dir.create('model_results', showWarnings = FALSE)
+```
+
+```{r}
+#| eval: false
+saveRDS(
+  list(
+    split = stars_split, train = stars_train, test = stars_test,
+    folds = stars_folds, recipe_full = recipe_full,
+    recipe_no_redshift = recipe_no_redshift
+  ),
+  'model_results/model_setup.rds'
+)
+```
+
+# Model Results
+
+## LDA
+
+For our first model, we will focus on LDA. It assumes that the predictors are normally distributed within each class and that the classes have the same covariance matrix.
+
+```{r}
+# Model specification
+lda_model <- discrim_linear() %>%
+  set_engine('MASS') %>%
+  set_mode('classification')
+
+# Workflows creation
+lda_full_wf <- workflow() %>%
+  add_model(lda_model) %>%
+  add_recipe(recipe_full)
+
+lda_no_redshift_wf <- workflow() %>%
+  add_model(lda_model) %>%
+  add_recipe(recipe_no_redshift)
+
+# Cross-validation
+set.seed(131)
+
+lda_full_cv <- lda_full_wf %>%
+  fit_resamples(resamples = stars_folds, metrics = stars_metrics)
+
+lda_no_redshift_cv <- lda_no_redshift_wf %>%
+  fit_resamples(resamples = stars_folds, metrics = stars_metrics)
+
+# Results table
+lda_results <- bind_rows(
+  collect_metrics(lda_full_cv) %>% mutate(Predictor_Set = 'With redshift'),
+  collect_metrics(lda_no_redshift_cv) %>% mutate(Predictor_Set = 'Without redshift')
+)
+
+lda_results %>%
+  select(Predictor_Set, .metric, mean, std_err) %>%
+  kable(digits = 4, caption = 'Cross-validation performance of LDA') %>%
+  kable_styling(full_width = FALSE)
+```
+
+According to the table above, which shows the cross-validation accuracy and ROC AUC for both including redshift and without redshift, we observed a decrease in the mean cross-validation accuracy from 84.63% to 75.22% and a decrease in the ROC AUC from 0.9378 to 0.8187 after removing redshift. This decrease in accuracy indicates that redshift provides important information for classification. However, since the accuracy without redshift still remains at a higher percentage, predictors other than redshift still contain useful information for classifying sky objects.
+
+## QDA
+
+Different from LDA, QDA allows different covariance matrix for each class. Since different classes have different redshift variability, QDA is useful for assessing whether allowing classes to have different variances would improve the accuracy of classification.
+
+```{r}
+# Model specification
+qda_model <- discrim_quad() %>%
+  set_engine('MASS') %>%
+  set_mode('classification')
+
+# Workflow
+qda_full_wf <- workflow() %>%
+  add_model(qda_model) %>%
+  add_recipe(recipe_full)
+
+qda_no_redshift_wf <- workflow() %>%
+  add_model(qda_model) %>%
+  add_recipe(recipe_no_redshift)
+
+# Cross-validation
+set.seed(131)
+
+qda_full_cv <- qda_full_wf %>%
+  fit_resamples(resamples = stars_folds, metrics = stars_metrics)
+
+qda_no_redshift_cv <- qda_no_redshift_wf %>%
+  fit_resamples(resamples = stars_folds, metrics = stars_metrics)
+
+# Results table
+qda_results <- bind_rows(
+  collect_metrics(qda_full_cv) %>% mutate(Predictor_Set = 'With redshift'),
+  collect_metrics(qda_no_redshift_cv) %>% mutate(Predictor_Set = 'Without redshift')
+)
+
+qda_results %>%
+  select(Predictor_Set, .metric, mean, std_err) %>%
+  kable(digits = 4, caption = 'Cross-validation performance of QDA') %>%
+  kable_styling(full_width = FALSE)
+```
+
+Looking at the table of results from QDA, we observed patterns similar to those in LDA. The mean accuracy decreases from 94.74% to 73.16%, and ROC AUC decreases from 0.9877 to 0.8604 after removing redshift. Since QDA allows each class to have its own covariance matrix, with large variability differences between classes, QDA may be a better model for including these variabilities than LDA. However, QDA's accuracy and ROC AUC decrease largely compared to those for LDA. This indicates that QDA's performance is more easily impacted by the inclusion of redshift.
+
+## Decision Tree
+
+Three hyperparameters are tuned for the decision tree. We used cost complexity, tree depth, and minimum node size. Cost complexity controls the penalty for the tree to be more complex, tree depth controls the maximum depth of the tree, and minimum node size controls the minimum number of observations that are required for splitting.
+
+```{r}
+tree_full_tune <- readRDS('model_results/tree_full_tune.rds')
+tree_no_redshift_tune <- readRDS('model_results/tree_no_redshift_tune.rds')
+
+tree_full_best <- select_best(tree_full_tune, metric = 'accuracy')
+tree_no_redshift_best <- select_best(tree_no_redshift_tune, metric = 'accuracy')
+```
+
+```{r}
+# Tuning plots
+autoplot(tree_full_tune) +
+  labs(title = 'Decision Tree Tuning: With Redshift') +
+  theme_minimal()
+
+autoplot(tree_no_redshift_tune) +
+  labs(title = 'Decision Tree Tuning: Without Redshift') +
+  theme_minimal()
+
+# Best hyperparameters
+bind_rows(
+  tree_full_best %>% mutate(Predictor_Set = 'With redshift'),
+  tree_no_redshift_best %>% mutate(Predictor_Set = 'Without redshift')
+) %>%
+  select(Predictor_Set, cost_complexity, tree_depth, min_n) %>%
+  kable(caption = 'Selected hyperparameters for decision tree') %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r}
+# Results
+tree_results <- bind_rows(
+  collect_metrics(tree_full_tune) %>%
+    filter(.config == tree_full_best$.config) %>%
+    mutate(Predictor_Set = 'With redshift'),
+  collect_metrics(tree_no_redshift_tune) %>%
+    filter(.config == tree_no_redshift_best$.config) %>%
+    mutate(Predictor_Set = 'Without redshift')
+)
+
+tree_results %>%
+  select(Predictor_Set, .metric, mean, std_err) %>%
+  kable(digits = 4, caption = 'Cross-validation performance of Decision Tree') %>%
+  kable_styling(full_width = FALSE)
+```
+
+A total of 24 hyperparameter combinations are evaluate, including cost complexity values of 0.00001, 0.0001, 0.001, and 0.01, tree depths of 5, 10, and 20, and minimum node sizes of 5 and 10. According to the tuning results, both predictor sets chose the same combination of hyperparameters with a cost complexity of 0.0001, a tree depth of 20, and a min_n of 5. These hyperparameters have the highest accuracy among all the combinations considered in the tuning process.
+
+From the table and plots, after removing redshift, the decision tree decreases its mean accuracy from 97.65% to 84.89% and its ROC AUC from 0.9920 to 0.9095. Compared to the results we get from LDA and QDA, the decision tree performs better without redshift, with a higher mean accuracy and ROC AUC, meaning that the decision tree might be a better method. A possible reason for this is that decision trees do not need the same distribution assumptions as LDA and QDA and create more flexible classification boundaries.
+
+## Random Forest
+
+For random forest, a total of nine hyperparameter combinations are evaluated, with mtry values of 2, 4, and 7, and min_n size of 5, 15, and 30. Among these hyperparameters two are tuned, including mtry and min_n. The first parameter controls the number of predictors randomly chosen for each split. We fix 200 trees to control our computational time.
+
+```{r}
+rf_model <- rand_forest(mtry = tune(), trees = 200, min_n = tune()) %>%
+  set_engine('ranger', importance = 'impurity', num.threads = 4) %>%
+  set_mode('classification')
+rf_full_wf <- workflow() %>% add_model(rf_model) %>% add_recipe(recipe_full)
+rf_no_redshift_wf <- workflow() %>% add_model(rf_model) %>% add_recipe(recipe_no_redshift)
+
+rf_full_tune <- readRDS('model_results/rf_full_tune.rds')
+rf_no_redshift_tune <- readRDS('model_results/rf_no_redshift_tune.rds')
+
+rf_full_best <- select_best(rf_full_tune, metric = 'accuracy')
+rf_no_redshift_best <- select_best(rf_no_redshift_tune, metric = 'accuracy')
+```
+
+```{r}
+# Tuning plots
+autoplot(rf_full_tune) +
+  labs(title = 'Random Forest Tuning: With Redshift') +
+  theme_minimal()
+
+autoplot(rf_no_redshift_tune) +
+  labs(title = 'Random Forest Tuning: Without Redshift') +
+  theme_minimal()
+```
+
+```{r}
+bind_rows(
+  rf_full_best %>% mutate(Predictor_Set = 'With redshift'),
+  rf_no_redshift_best %>% mutate(Predictor_Set = 'Without redshift')
+) %>%
+  mutate(trees = 200) %>%
+  select(Predictor_Set, mtry, min_n, trees) %>%
+  kable(caption = 'Selected hyperparameters for random forest') %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r}
+rf_results <- bind_rows(
+  collect_metrics(rf_full_tune) %>%
+    filter(.config == rf_full_best$.config) %>%
+    mutate(Predictor_Set = 'With redshift'),
+  collect_metrics(rf_no_redshift_tune) %>%
+    filter(.config == rf_no_redshift_best$.config) %>%
+    mutate(Predictor_Set = 'Without redshift')
+)
+
+rf_results %>%
+  select(Predictor_Set, .metric, mean, std_err) %>%
+  kable(digits = 4, caption = 'Cross-validation performance of Random Forest') %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r}
+#| echo: false
+
+stopifnot(
+  identical(stars_folds$splits, tree_full_tune$splits),
+  identical(stars_folds$splits, tree_no_redshift_tune$splits),
+  identical(stars_folds$splits, rf_full_tune$splits),
+  identical(stars_folds$splits, rf_no_redshift_tune$splits),
+  nrow(inner_join(stars_train, stars_test, by = names(stars_model))) == 0
+)
+```
+
+Both the predictor sets select an mtry value of 4, so four randomly selected predictors are considered in each split. But the one include redshift chooses a min_n value of 15, and the other one chooses a min_n value of 5. A smaller value of min_n can allow the trees to have more splits on smaller groups of observations, so that the model can include more details about the predictors.
+
+For the results of the random forest, without redshift included, the accuracy decreases from 97.89% to 87.73%, and the ROC AUC decreases from 0.9961 to 0.9529. Although removing redshift decreases accuracy by 10.16 percentage points, the random forest still classifies 87.73% of the observations to their correct class. Compared with the decision tree, random forest has higher accuracy and ROC AUC for both predictor sets, with better performance in the set without redshift.
+
+# Model Comparison and Selection
+
+After getting our results from the four methods, we want to choose the one with the best performance for our testing data.
+
+## Model Performance 
+The first thing we want to do is to put all of our results from different models into one table.
+
+```{r}
+model_results <- bind_rows(
+  lda_results %>% mutate(Model = 'LDA'),
+  qda_results %>% mutate(Model = 'QDA'),
+  tree_results %>% mutate(Model = 'Decision Tree'),
+  rf_results %>% mutate(Model = 'Random Forest')
+) %>%
+  select(Model, Predictor_Set, .metric, mean, std_err)
+
+model_results %>%
+  select(Model, Predictor_Set, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  arrange(Predictor_Set, desc(accuracy)) %>%
+  kable(digits = 4, caption = 'Cross-validation performance of all classification models') %>%
+  kable_styling(full_width = FALSE)
+```
+
+And then, based on the table, we want to create a chart to illustrate the differences in accuracy and the area under the ROC curve before and after removing the redshift.
+
+```{r}
+model_results %>%
+  mutate(Model = factor(Model, levels = c('LDA', 'QDA', 'Decision Tree', 'Random Forest'))) %>%
+  ggplot(aes(x = Model, y = mean, fill = Predictor_Set)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_errorbar(aes(ymin = mean - std_err, ymax = mean + std_err),
+                position = position_dodge(width = 0.8), width = 0.2) +
+  facet_wrap(~ .metric, ncol = 1) +
+  labs(title = 'Cross-validation Performance by Model', x = 'Model',
+       y = 'Mean Cross-validation Scores', fill = 'Predictor Set') +
+  theme_minimal()
+```
+
+From the chart, random forest has the highest mean cross-validation accuracy and ROC AUC for both predictor sets. Decision tree ranks second in performance. When we include redshift, there is only a small difference between these two models. When we exclude redshift, random forest tends to achieve the highest mean accuracy with 87.73% among all models. This indicates that both the tree-based models can be a better choice for our dataset, especially random forest.
+
+## The Role of Redshift
+
+To address RQ2, we want to analyze how redshift affects model performance. Below are the table and the plot for the differences in accuracy and ROC AUC after removing redshift.
+
+```{r}
+redshift_impact <- model_results %>%
+  select(Model, Predictor_Set, .metric, mean) %>%
+  pivot_wider(names_from = Predictor_Set, values_from = mean) %>%
+  mutate(Decrease = `With redshift` - `Without redshift`)
+
+redshift_impact %>%
+  select(Model, .metric, Decrease) %>%
+  pivot_wider(names_from = .metric, values_from = Decrease) %>%
+  mutate(accuracy = accuracy * 100) %>%
+  rename('Accuracy Decrease (Percentage points)' = accuracy, 'ROC AUC Decrease' = roc_auc) %>%
+  kable(digits = 4, caption = 'Decrease in classification performance after removing redshift') %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r}
+redshift_impact %>%
+  filter(.metric == 'accuracy') %>%
+  mutate(Decrease = Decrease * 100) %>%
+  ggplot(aes(x = reorder(Model, Decrease), y = Decrease, fill = Model)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = round(Decrease, 2)), hjust = -0.15) +
+  coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = 'Impact of Removing Redshift on Classification Accuracy',
+       x = 'Model', y = 'Accuracy Decrease (Percentage points)') +
+  theme_minimal()
+```
+
+From the table and the plot, we observed that removing redshift have a negative effect on both accuracy and ROC AUC for all four methods, confirming our initial assessment that redshift provides important information for classifying objects. QDA has the largest decrease in its accuracy (21.58% decrease), and this may be due to its ability to consider redshift variability differences among different classes. Although LDA has the lowest decrease in its accuracy, the overall performance is lower than that of the decision tree and random forest. Random forest still has the highest accuracy and ROC AUC after removing redshift. Overall, these results show that other predictors also contain useful information for the classification, and this is more evident in more flexible models.
+
+## Computation Efficiency
+
+Decision tree and random forest are time-consuming models for the tuning process. Below is the table that contains the actual tuning time for both of them.
+
+```{r}
+tree_runtime <- readRDS('model_results/tree_runtime.rds')
+rf_runtime <- readRDS('model_results/rf_runtime.rds')
+
+runtime_results <- bind_rows(tree_runtime, rf_runtime)
+
+runtime_results %>%
+  kable(digits = 2, caption = 'Computational time for hyperparameter tuning') %>%
+  kable_styling(full_width = FALSE)
+```
+
+Hyperparameter tuning for the decision tree took less time overall compared to the tuning for the random forest. Both models increase their tuning time when redshift is excluded. A possible reason for this might be that the models may require more splits to distinguish between classes without the useful information provided by the redshift. Although random forest has higher accuracy than decision tree, it requires more computational time for the tuning process. But for our case, this time increase is acceptable.
+
+## Final Model Selection
+
+Since random forest reaches the highest accuracy in both predictor sets with an acceptable computational time, we consider random forest with and without redshift to predict the testing set. The reason why we chose two sets of predictor variables is that we also wanted to compare the classification results while accounting for the effects of redshift.
+
+# Final Model Evaluation
+
+After choosing our best models, we want to check how they perform on our testing data.
+
+```{r}
+# Workflow
+rf_full_final_wf <- finalize_workflow(rf_full_wf, rf_full_best)
+rf_no_redshift_final_wf <- finalize_workflow(rf_no_redshift_wf, rf_no_redshift_best)
+
+# Fit
+set.seed(131)
+rf_full_fit <- fit(rf_full_final_wf, data = stars_train)
+
+set.seed(131)
+rf_no_redshift_fit <- fit(rf_no_redshift_final_wf, data = stars_train)
+
+# Prediction
+rf_full_pred <- augment(rf_full_fit, new_data = stars_test)
+rf_no_redshift_pred <- augment(rf_no_redshift_fit, new_data = stars_test)
+
+# Prediction table
+rf_full_pred %>%
+  select(class, .pred_class, .pred_GALAXY, .pred_QSO, .pred_STAR) %>%
+  head() %>%
+  rmarkdown::paged_table()
+```
+
+According to the table, the first 6 rows of the observations are all correctly classified by random forest with redshift. For each observation, it also shows the predicted probability for each class and chooses the class that has the highest probability. Now we want to check the entire testing data.
+
+## Overall Performance
+
+For evaluating the models' overall performance, we will sum up the accuracy and ROC AUC values for both training data and testing data, including the testing error.
+
+```{r}
+rf_full_test_metrics <- stars_metrics(
+  rf_full_pred, truth = class, estimate = .pred_class,
+  .pred_GALAXY, .pred_QSO, .pred_STAR
+)
+
+rf_no_redshift_test_metrics <- stars_metrics(
+  rf_no_redshift_pred, truth = class, estimate = .pred_class,
+  .pred_GALAXY, .pred_QSO, .pred_STAR
+)
+
+final_test_results <- bind_rows(
+  rf_full_test_metrics %>% mutate(Predictor_Set = 'With redshift'),
+  rf_no_redshift_test_metrics %>% mutate(Predictor_Set = 'Without redshift')
+) %>%
+  select(Predictor_Set, .metric, .estimate) %>%
+  pivot_wider(names_from = .metric, values_from = .estimate) %>%
+  mutate(Error_Rate = 1 - accuracy)
+
+# Results (Testing and Training) with test error
+rf_results %>%
+  select(Predictor_Set, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  rename(CV_Accuracy = accuracy, CV_AUC = roc_auc) %>%
+  left_join(final_test_results, by = 'Predictor_Set') %>%
+  rename(Test_Accuracy = accuracy, Test_AUC = roc_auc) %>%
+  kable(digits = 4, caption = 'Comparison of cross-validation and testing performance') %>%
+  kable_styling(full_width = FALSE)
+```
+
+For the testing data, the random forest with redshift has an accuracy of 97.74%, an AUC of 0.9961, and a testing error rate of only 0.0226. After removing redshift, the testing accuracy decreases to 87.82%, the AUC decreases to 0.9543, and the testing error rate increases to 0.1218. Since the model can still correctly classify approximately 88% of the testing observations using the remaining predictors, those predictors also contain important information for classification. The testing accuracy and AUC are also close to their cross-validation results, suggesting that cross-validation provides a reasonable estimate of model performance.
+
+## Confusion Matrices
+
+Confusion matrices can provide us with a clear illustration of how a model's performance is for each class. Two confusion matrices are constructed to help us get an idea of how redshift affects classification for each class.
+
+```{r}
+# With redshift
+rf_full_cm <- rf_full_pred %>%
+  conf_mat(truth = class, estimate = .pred_class)
+rf_full_cm
+
+autoplot(rf_full_cm, type = 'heatmap') +
+  labs(title = 'Confusion Matrix: Random Forest with Redshift') +
+  theme_minimal()
+
+# Without redshift
+rf_no_redshift_cm <- rf_no_redshift_pred %>%
+  conf_mat(truth = class, estimate = .pred_class)
+
+rf_no_redshift_cm
+
+autoplot(rf_no_redshift_cm, type = 'heatmap') +
+  labs(title = 'Confusion Matrix: Random Forest without Redshift') +
+  theme_minimal()
+```
+
+Based on the matrices, we can see that most of the incorrectly classified objects are quasars and galaxies. All 4319 stars are correctly classified with redshift. This also connects to what we found in EDA, where stars have redshift values very close to zero with small variability. After removing redshift, the number of misclassified stars increased significantly. Galaxies are the least affected. These results indicate that redshift is especially useful for distinguishing stars from galaxies and quasars. The model has more difficulty distinguishing between classes without redshift.
+
+## ROC Curves
+
+ROC curves are another way to check how the model performs on classification.
+
+```{r}
+# With redshift
+rf_full_pred %>%
+  roc_curve(truth = class, .pred_GALAXY, .pred_QSO, .pred_STAR) %>%
+  autoplot() +
+  labs(title = 'ROC Curves: Random Forest with Redshift') +
+  theme_minimal()
+
+# Without redshift
+rf_no_redshift_pred %>%
+  roc_curve(truth = class, .pred_GALAXY, .pred_QSO, .pred_STAR) %>%
+  autoplot() +
+  labs(title = 'ROC Curves: Random Forest without Redshift') +
+  theme_minimal()
+```
+
+From the two plots, we can observe a decrease in AUC for all three classes when the model excludes redshift. When including redshift, this corresponds to what we noticed in the confusion matrices: AUC for all three classes is considerably larger, especially for stars. And for the ROC curves after removing redshift, all three curves show a decrease in each AUC, and this change is most noticeable for stars. However, all three curves still have large AUCs without considering redshift, meaning that the classification results remain in a high accuracy.
+
+## Variable Importance
+
+Variable importance plots are useful visualizations to help us understand the weight of each predictor in classifying a class.
+
+```{r}
+# With redshift
+rf_full_fit %>%
+  extract_fit_parsnip() %>%
+  vip::vi() %>%
+  ggplot(aes(x = reorder(Variable, Importance), y = Importance)) +
+  geom_col() +
+  coord_flip() +
+  labs(title = 'Variable Importance: Random Forest with Redshift',
+       x = 'Variable', y = 'Importance') +
+  theme_minimal()
+```
+
+```{r}
+# Without redshift
+rf_no_redshift_fit %>%
+  extract_fit_parsnip() %>%
+  vip::vi() %>%
+  ggplot(aes(x = reorder(Variable, Importance), y = Importance)) +
+  geom_col() +
+  coord_flip() +
+  labs(title = 'Variable Importance: Random Forest without Redshift',
+       x = 'Variable', y = 'Importance') +
+  theme_minimal()
+```
+
+From the first plot, it is clear to see that redshift is much more important than all the other predictors. The second plot shows that the photometric magnitudes become the most important predictors, especially z, g, and u, and alpha and delta have the lowest importance. These findings and observations are consistent with what we have analyzed.
+
+# Discussion and Conclusion
+
+Through our analysis, we now have enough information to address the two RQs we want to investigate. For the first question, random forest produces results that have the highest cross-validation accuracy and ROC AUC for both predictor sets. For the predictor set that include redshift, the model reaches to a testing accuracy of 97.74%, a ROC AUC of 0.9961, and a testing error rate of only 2.26%. As a result, random forest is the best method for classifying celestial objects into three classes for our dataset.
+
+Our second RQ focuses on how redshift affects classification performance for all the methods. Based on our previous analysis, removing redshift has negative effects on the performance of all four methods. For random forest, the testing accuracy decreases by 9.92 percentage points after removing redshift, with stars as the most affected class. The ROC curves and variable importance plots also support that redshift is the most useful predictor. However, accuracy and ROC AUC remain high without considering redshift. For example, our best model, random forest, has a testing accuracy of 87.82%. Thus, other predictors, especially photometric magnitudes, also provide valuable information for celestial object classification when we do not know redshift.
+
+The main limitation for this project is that the class proportions are imbalanced in our dataset. Although we performed stratified sampling to maintain similar class proportions, it does not eliminate the imbalance. We have also discovered in the EDA that there are observations that share the same object identifiers. This makes it difficult to completely eliminate the possibility of repeated observations of the same object. Another limitation should be addressed is that only a range of hyperparameters is used for saving computational time. Future studies could explore a wider range of hyperparameters and use data from other related surveys to investigate whether models can maintain their performance on different datasets.
